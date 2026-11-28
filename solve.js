@@ -151,11 +151,16 @@ function editRuns(a, b) {
 
   // Walk the recorded frontiers back, recomputing each step's choice the same
   // way the forward pass did; snakes become KEEP runs, single steps DEL/INS.
-  const rev = [];
+  // rev holds kind,count pairs, at most two per step plus one.
+  const rev = new Int32Array(4 * D + 4);
+  let rl = 0;
   const emit = (kind, count) => {
-    const last = rev.length - 1;
-    if (last >= 0 && rev[last][0] === kind) rev[last][1] += count;
-    else rev.push([kind, count]);
+    if (rl > 0 && rev[rl - 2] === kind) rev[rl - 1] += count;
+    else {
+      rev[rl] = kind;
+      rev[rl + 1] = count;
+      rl += 2;
+    }
   };
   x = Rl[(D * (D + 3)) / 2 + ((K + D) >> 1)];
   let k = K;
@@ -190,12 +195,7 @@ function editRuns(a, b) {
   }
   if (x > -1) emit(KEEP, x + 1);
 
-  const runs = new Array(rev.length);
-  for (let i = 0; i < rev.length; i++) {
-    const r = rev[rev.length - 1 - i];
-    runs[i] = { kind: r[0], count: r[1] };
-  }
-  return runs;
+  return { rev, rl };
 }
 
 /** make.fun's patch of input.old into input.new. */
@@ -213,28 +213,40 @@ export function run(input) {
   const m = lb + (bareB ? 1 : 0);
 
   // Intern every line: one id per distinct content, twice, plus the flag that
-  // says the line kept its "\n" (every line but a bare last one did).
+  // says the line kept its "\n" (every line but a bare last one did). A line
+  // matching its predecessor skips the table lookup — repeated boilerplate
+  // arrives in runs.
   const map = new Map();
   let cid = 0;
+  let lastS = null;
+  let lastC = 0;
   const ai = new Int32Array(n);
   for (let i = 0; i < n; i++) {
     const s = pa[i];
-    let c = map.get(s);
-    if (c === undefined) {
-      c = cid++;
-      map.set(s, c);
+    if (s !== lastS) {
+      let c = map.get(s);
+      if (c === undefined) {
+        c = cid++;
+        map.set(s, c);
+      }
+      lastS = s;
+      lastC = c;
     }
-    ai[i] = c * 2 + (i < la ? 1 : 0);
+    ai[i] = lastC * 2 + (i < la ? 1 : 0);
   }
   const bi = new Int32Array(m);
   for (let i = 0; i < m; i++) {
     const s = pb[i];
-    let c = map.get(s);
-    if (c === undefined) {
-      c = cid++;
-      map.set(s, c);
+    if (s !== lastS) {
+      let c = map.get(s);
+      if (c === undefined) {
+        c = cid++;
+        map.set(s, c);
+      }
+      lastS = s;
+      lastC = c;
     }
-    bi[i] = c * 2 + (i < lb ? 1 : 0);
+    bi[i] = lastC * 2 + (i < lb ? 1 : 0);
   }
 
   // The common prefix, then the common suffix of what is left.
@@ -243,19 +255,22 @@ export function run(input) {
   let suffix = 0;
   while (suffix < n - prefix && suffix < m - prefix && ai[n - 1 - suffix] === bi[m - 1 - suffix]) suffix++;
 
-  const runs = editRuns(ai.subarray(prefix, n - suffix), bi.subarray(prefix, m - suffix));
+  const { rev, rl } = editRuns(ai.subarray(prefix, n - suffix), bi.subarray(prefix, m - suffix));
 
   // The change runs: a stretch of deletions and insertions between two kept
   // lines, at old line o and new line p (positions in the full texts).
+  // rev's pairs sit in reverse order, last first.
   const changes = [];
   let o = prefix;
   let p = prefix;
   let deleted = 0;
   let inserted = 0;
-  for (const r of runs) {
-    if (r.kind === KEEP) {
-      o += r.count;
-      p += r.count;
+  for (let i = rl - 2; i >= 0; i -= 2) {
+    const kind = rev[i];
+    const count = rev[i + 1];
+    if (kind === KEEP) {
+      o += count;
+      p += count;
       continue;
     }
     let c = changes.length ? changes[changes.length - 1] : undefined;
@@ -263,14 +278,14 @@ export function run(input) {
       c = { o, p, dels: 0, ins: 0 };
       changes.push(c);
     }
-    if (r.kind === DEL) {
-      c.dels += r.count;
-      o += r.count;
-      deleted += r.count;
+    if (kind === DEL) {
+      c.dels += count;
+      o += count;
+      deleted += count;
     } else {
-      c.ins += r.count;
-      p += r.count;
-      inserted += r.count;
+      c.ins += count;
+      p += count;
+      inserted += count;
     }
   }
 
@@ -283,7 +298,7 @@ export function run(input) {
     else hunks.push([c]);
   }
 
-  const parts = [`${FORMAT} old=${n} new=${m} hunks=${hunks.length} deleted=${deleted} inserted=${inserted}\n`];
+  let out = `${FORMAT} old=${n} new=${m} hunks=${hunks.length} deleted=${deleted} inserted=${inserted}\n`;
   const lastA = n - 1;
   const lastB = m - 1;
   for (const h of hunks) {
@@ -294,25 +309,33 @@ export function run(input) {
     const after = Math.min(CONTEXT, n - (last.o + last.dels));
     const oldEnd = last.o + last.dels + after;
     const newEnd = last.p + last.ins + after;
-    parts.push(`@ ${oldStart + 1} ${oldEnd - oldStart} ${newStart + 1} ${newEnd - newStart}\n`);
+    out += `@ ${oldStart + 1} ${oldEnd - oldStart} ${newStart + 1} ${newEnd - newStart}\n`;
     let at = oldStart;
     for (const c of h) {
       for (; at < c.o; at++) {
-        parts.push(at === lastA && bareA ? `=${pa[at]}\n%\n` : `=${pa[at]}\n`);
+        out += '=';
+        out += pa[at];
+        out += at === lastA && bareA ? '\n%\n' : '\n';
       }
       for (let i = 0; i < c.dels; i++) {
         const at2 = c.o + i;
-        parts.push(at2 === lastA && bareA ? `-${pa[at2]}\n%\n` : `-${pa[at2]}\n`);
+        out += '-';
+        out += pa[at2];
+        out += at2 === lastA && bareA ? '\n%\n' : '\n';
       }
       for (let i = 0; i < c.ins; i++) {
         const at2 = c.p + i;
-        parts.push(at2 === lastB && bareB ? `+${pb[at2]}\n%\n` : `+${pb[at2]}\n`);
+        out += '+';
+        out += pb[at2];
+        out += at2 === lastB && bareB ? '\n%\n' : '\n';
       }
       at = c.o + c.dels;
     }
     for (; at < oldEnd; at++) {
-      parts.push(at === lastA && bareA ? `=${pa[at]}\n%\n` : `=${pa[at]}\n`);
+      out += '=';
+      out += pa[at];
+      out += at === lastA && bareA ? '\n%\n' : '\n';
     }
   }
-  return parts.join('');
+  return out;
 }
