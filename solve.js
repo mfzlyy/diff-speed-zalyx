@@ -21,172 +21,30 @@ const INS = 2;
 // alone reject it (NONE + 1 < n and NONE < m + k are both false).
 const NONE = 0x3fffffff;
 
-// The history buffer every call shares: grown on demand, never shrunk. Round
-// d's frontier of d + 1 values (diagonals k = -d..d step 2, index j = (k+d)/2)
-// sits at S_d + j, S_d = d(d+3)/2, followed by a pad cell kept at NONE so a
-// round can read its predecessor's j = 0..d cells unconditionally.
-let R = new Int32Array(1 << 22);
+// The history buffer and the edit-script search live in a small wasm module
+// (assembled at build time; the bytes ship here). Memory layout, byte offsets:
+// a (n i32) | b (m i32) | rev (4*(n+m)+5 i32) | R history (grows with memory).
+// R holds every round's frontier: round d's d + 1 values (diagonals
+// k = -d..d step 2, index j = (k+d)/2) sit at S_d + j, S_d = d(d+3)/2,
+// followed by a pad cell kept at NONE so a round can read its predecessor's
+// j = 0..d cells unconditionally. The winner can only sit on diagonal
+// k = n - m, so each round checks just that one cell after its row is done.
+const _bin = Uint8Array.from(atob('AGFzbQEAAAABEwJgBH9/f38Bf2AGf39/f39/AX8DAwIAAQUDAQBABw8CA21lbQIABXNvbHZlAAEKvwgCYgAgAUEASgRAIAAgAUECa0ECdGooAgAgAkYEQCAAIAFBAWtBAnRqIAAgAUEBa0ECdGooAgAgA2o2AgAgAQ8LCyAAIAFBAnRqIAI2AgAgACABQQFqQQJ0aiADNgIAIAFBAmoL2QcBHX9BfyEGQX8hBwJAA0AgBkEBaiABTg0BIAdBAWogA04NASAAIAZBAWpBAnRqKAIAIAIgB0EBakECdGooAgBHDQEgBkEBaiEGIAdBAWohBwwACwsgBUEEa0H/////AzYCACAFIAY2AgAgBUEEakH/////AzYCAEEAIQlBACEKIAFBAWshGCAGIBhIIAcgA0EBa0hyBEAgASADayEWIAEgA2ohIEECIQs/AEGAgARsIAVrQQJ2IRpBASEIAkADQCAIICBKDQEgCyAIakECaiEhICEgGkoEQCAFICFBBGxqPwBBgIAEbGtB//8DakEQdiEiICJBAUgEQEEBISILICJAABo/AEGAgARsIAVrQQJ2IRogISAaSgRAAAsLIAsgCEEBamshDCAMIAhqIQ1B/////wMhDkEAIAhrIRAgAyAIayERIAwhEiALIRMCQANAIBIgDUoNASAFIBJBAnRqKAIAIQ8gDkEBaiEUIA8hDiAUIAFOBEAgD0F+IA8gEUgbIRQFIA8gFEogDyARSHEEQCAPIRQLCyAUQX5GBEAgBSATQQJ0akH/////AzYCAAUgFCAQayEVAkADQCAUQQFqIAFODQEgFUEBaiADTg0BIAAgFEEBakECdGooAgAgAiAVQQFqQQJ0aigCAEcNASAUQQFqIRQgFUEBaiEVDAALCyAFIBNBAnRqIBQ2AgALIBJBAWohEiATQQFqIRMgEEECaiEQIBFBAmohEQwACwsgBSALIAhqQQFqQQJ0akH/////AzYCACAWIAhqIRcgF0EATiAXIAggCGpMcSAXQQFxRXEEQCAFIAsgF0EBdWpBAnRqKAIAIBhGBEAgCCEJIBYhCgwDCwsgCyAIakECaiELIAhBAWohCAwACwsLQQAhGSAJIAlBA2psQQJtIQsgBSALIAogCWpBAXVqQQJ0aigCACEGIAohECADIApqIREgCSEIAkADQCAIQQFIDQEgCyAIQQFqayEMIBAgCGpBAXUhGyAFIAwgG2pBAWtBAnRqKAIAIQ4gBSAMIBtqQQJ0aigCACEPIA5BAWpBfiAOQQFqIAFIGyEdIA9BfiAPIBFIGyEeIAYhHCAdIB5OBEAgHCAdayEfIB1BAWshBiAQQQFrIRAgEUEBayERIB9BAEoEQCAEIBlBACAfEAAhGQsgBCAZQQFBARAAIRkFIBwgHmshHyAeIQYgEEEBaiEQIBFBAWohESAfQQBKBEAgBCAZQQAgHxAAIRkLIAQgGUECQQEQACEZCyAMIQsgCEEBayEIDAALCyAGQX9KBEAgBCAZQQAgBkEBahAAIRkLIBkL'), (c) => c.charCodeAt(0));
+const _wasm = new WebAssembly.Instance(new WebAssembly.Module(_bin));
+const _mem = _wasm.exports.mem;
+const _solve = _wasm.exports.solve;
+let _mi = new Int32Array(_mem.buffer);
 
 /**
- * The edit script of ids a into ids b as a list of { kind, count } runs:
- * Myers's greedy search with the deletion tie-break. Row d is computed from
- * row d - 1 alone: diagonal k's candidates are the adjacent cells j - 1
- * (deletion from k - 1) and j (insertion from k + 1) of the previous row.
+ * The edit script of the ids at aOff..aOff+n into the ids at bOff..bOff+m as
+ * flat kind,count pairs in reverse order, returned as { rev, rl }.
  */
-function editRuns(a, b) {
-  const n = a.length;
-  const m = b.length;
-  const maxEdit = n + m;
-  let Rl = R;
-
-  // d = 0: the snake from the start.
-  let x = -1;
-  let y = -1;
-  while (x + 1 < n && y + 1 < m && a[x + 1] === b[y + 1]) {
-    x++;
-    y++;
-  }
-  Rl[0] = x;
-  Rl[1] = NONE;
-  // The end is on one diagonal only: x = n - 1 and y = m - 1 can only sit on
-  // k = n - m, so each round checks just that one cell after its row is done.
-  const kt = n - m;
-  const n1 = n - 1;
-  let D = 0;
-  let K = 0;
-  if (x < n1 || x < m - 1) {
-    let base = 2;
-    for (let d = 1; d <= maxEdit; d++) {
-      if (base + d + 2 > Rl.length) {
-        const g = new Int32Array(Rl.length * 2);
-        g.set(Rl.subarray(0, base));
-        R = Rl = g;
-      }
-      const pbase = base - (d + 1);
-      const pend = pbase + d;
-      // One load per step: this step's insertion read is the next step's
-      // deletion read. mk tracks m + k. A step's chosen candidate is
-      // prev + 1 (deletion wins ties) unless it leaves the old text or the
-      // insertion reaches further and stays inside the new text.
-      let xDel = NONE;
-      let k = -d;
-      let mk = m - d;
-      let pj = pbase;
-      let ri = base;
-      // Two cells per turn, both inlined.
-      for (; pj <= pend - 1; pj += 2, ri += 2, k += 4, mk += 4) {
-        let xIns = Rl[pj];
-        let prev = xDel;
-        xDel = xIns;
-        let nx = prev + 1;
-        if (nx >= n) nx = xIns < mk ? xIns : -2;
-        else if (xIns > nx && xIns < mk) nx = xIns;
-        if (nx === -2) {
-          Rl[ri] = NONE;
-        } else {
-          let ny = nx - k;
-          // The snake: usually the first comparison fails, so it goes first.
-          while (a[nx + 1] === b[ny + 1] && nx + 1 < n && ny + 1 < m) {
-            nx++;
-            ny++;
-          }
-          Rl[ri] = nx;
-        }
-        xIns = Rl[pj + 1];
-        prev = xDel;
-        xDel = xIns;
-        nx = prev + 1;
-        const mk2 = mk + 2;
-        if (nx >= n) nx = xIns < mk2 ? xIns : -2;
-        else if (xIns > nx && xIns < mk2) nx = xIns;
-        if (nx === -2) {
-          Rl[ri + 1] = NONE;
-        } else {
-          let ny = nx - k - 2;
-          while (a[nx + 1] === b[ny + 1] && nx + 1 < n && ny + 1 < m) {
-            nx++;
-            ny++;
-          }
-          Rl[ri + 1] = nx;
-        }
-      }
-      for (; pj <= pend; pj++, ri++, k += 2, mk += 2) {
-        const xIns = Rl[pj];
-        const prev = xDel;
-        xDel = xIns;
-        let nx = prev + 1;
-        if (nx >= n) nx = xIns < mk ? xIns : -2;
-        else if (xIns > nx && xIns < mk) nx = xIns;
-        if (nx === -2) {
-          Rl[ri] = NONE;
-          continue;
-        }
-        let ny = nx - k;
-        while (a[nx + 1] === b[ny + 1] && nx + 1 < n && ny + 1 < m) {
-          nx++;
-          ny++;
-        }
-        Rl[ri] = nx;
-      }
-      Rl[base + d + 1] = NONE;
-      // kt sits on this round's diagonals iff kt + d is in [0, 2d] and even.
-      const ktj = kt + d;
-      if (ktj >= 0 && ktj <= d + d && (ktj & 1) === 0 && Rl[base + (ktj >> 1)] === n1) {
-        D = d;
-        K = kt;
-        break;
-      }
-      base += d + 2;
-    }
-  }
-
-  // Walk the recorded frontiers back, recomputing each step's choice the same
-  // way the forward pass did; snakes become KEEP runs, single steps DEL/INS.
-  // rev holds kind,count pairs, at most two per step plus one.
-  const rev = new Int32Array(4 * D + 4);
-  let rl = 0;
-  const emit = (kind, count) => {
-    if (rl > 0 && rev[rl - 2] === kind) rev[rl - 1] += count;
-    else {
-      rev[rl] = kind;
-      rev[rl + 1] = count;
-      rl += 2;
-    }
-  };
-  x = Rl[(D * (D + 3)) / 2 + ((K + D) >> 1)];
-  let k = K;
-  let mk = m + K;
-  let base = (D * (D + 3)) / 2;
-  for (let d = D; d >= 1; d--) {
-    const pbase = base - (d + 1);
-    const j = (k + d) >> 1;
-    const xDel = Rl[pbase + j - 1];
-    const xIns = Rl[pbase + j];
-    const canDel = xDel + 1 < n;
-    const canIns = xIns < mk;
-    const byDel = canDel ? xDel + 1 : -2;
-    const byIns = canIns ? xIns : -2;
-    const fromX = x;
-    let kind;
-    if (byDel >= byIns) {
-      kind = DEL;
-      x = xDel;
-      k -= 1;
-      mk -= 1;
-    } else {
-      kind = INS;
-      x = xIns;
-      k += 1;
-      mk += 1;
-    }
-    const snake = fromX - (kind === DEL ? xDel + 1 : xIns);
-    if (snake > 0) emit(KEEP, snake);
-    emit(kind, 1);
-    base = pbase;
-  }
-  if (x > -1) emit(KEEP, x + 1);
-
-  return { rev, rl };
+function editRuns(aOff, n, bOff, m) {
+  // rev and R must sit past the interned ids: b ends at index bOff + m.
+  const revOff = (bOff + m) * 4;
+  const rl = _solve(aOff * 4, n, bOff * 4, m, revOff, revOff + (4 * (n + m) + 5) * 4);
+  if (_mi.buffer !== _mem.buffer) _mi = new Int32Array(_mem.buffer);
+  return { rev: _mi.subarray(revOff / 4, revOff / 4 + rl), rl };
 }
 
 /** make.fun's patch of input.old into input.new. */
@@ -206,12 +64,13 @@ export function run(input) {
   // Intern every line: one id per distinct content, twice, plus the flag that
   // says the line kept its "\n" (every line but a bare last one did). A line
   // matching its predecessor skips the table lookup — repeated boilerplate
-  // arrives in runs.
+  // arrives in runs. The ids go straight into the wasm memory: a at 0, b at n.
+  if (_mi.buffer !== _mem.buffer) _mi = new Int32Array(_mem.buffer);
   const map = new Map();
   let cid = 0;
   let lastS = null;
   let lastC = 0;
-  const ai = new Int32Array(n);
+  const ai = _mi.subarray(0, n);
   for (let i = 0; i < n; i++) {
     const s = pa[i];
     if (s !== lastS) {
@@ -225,7 +84,7 @@ export function run(input) {
     }
     ai[i] = lastC * 2 + (i < la ? 1 : 0);
   }
-  const bi = new Int32Array(m);
+  const bi = _mi.subarray(n, n + m);
   for (let i = 0; i < m; i++) {
     const s = pb[i];
     if (s !== lastS) {
@@ -246,7 +105,7 @@ export function run(input) {
   let suffix = 0;
   while (suffix < n - prefix && suffix < m - prefix && ai[n - 1 - suffix] === bi[m - 1 - suffix]) suffix++;
 
-  const { rev, rl } = editRuns(ai.subarray(prefix, n - suffix), bi.subarray(prefix, m - suffix));
+  const { rev, rl } = editRuns(prefix, n - prefix - suffix, n + prefix, m - prefix - suffix);
 
   // The change runs: a stretch of deletions and insertions between two kept
   // lines, at old line o and new line p (positions in the full texts).
