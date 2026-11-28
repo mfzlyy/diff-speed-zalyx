@@ -48,14 +48,15 @@ function editRuns(a, b) {
   }
   Rl[0] = x;
   Rl[1] = NONE;
+  // The end is on one diagonal only: x = n - 1 and y = m - 1 can only sit on
+  // k = n - m, so each round checks just that one cell after its row is done.
+  const kt = n - m;
+  const n1 = n - 1;
   let D = 0;
   let K = 0;
-  if (x + 1 < n || y + 1 < m) {
-    const n1 = n - 1;
-    const m1 = m - 1;
+  if (x < n1 || x < m - 1) {
     let base = 2;
-    let done = false;
-    for (let d = 1; d <= maxEdit && !done; d++) {
+    for (let d = 1; d <= maxEdit; d++) {
       if (base + d + 2 > Rl.length) {
         const g = new Int32Array(Rl.length * 2);
         g.set(Rl.subarray(0, base));
@@ -73,7 +74,7 @@ function editRuns(a, b) {
       let pj = pbase;
       let ri = base;
       // Two cells per turn, both inlined.
-      for (; pj <= pend - 1 && !done; pj += 2, ri += 2, k += 4, mk += 4) {
+      for (; pj <= pend - 1; pj += 2, ri += 2, k += 4, mk += 4) {
         let xIns = Rl[pj];
         let prev = xDel;
         xDel = xIns;
@@ -90,12 +91,6 @@ function editRuns(a, b) {
             ny++;
           }
           Rl[ri] = nx;
-          if (nx >= n1 && ny >= m1) {
-            D = d;
-            K = k;
-            done = true;
-            break;
-          }
         }
         xIns = Rl[pj + 1];
         prev = xDel;
@@ -113,14 +108,9 @@ function editRuns(a, b) {
             ny++;
           }
           Rl[ri + 1] = nx;
-          if (nx >= n1 && ny >= m1) {
-            D = d;
-            K = k + 2;
-            done = true;
-          }
         }
       }
-      for (; pj <= pend && !done; pj++, ri++, k += 2, mk += 2) {
+      for (; pj <= pend; pj++, ri++, k += 2, mk += 2) {
         const xIns = Rl[pj];
         const prev = xDel;
         xDel = xIns;
@@ -137,14 +127,15 @@ function editRuns(a, b) {
           ny++;
         }
         Rl[ri] = nx;
-        if (nx >= n1 && ny >= m1) {
-          D = d;
-          K = k;
-          done = true;
-          break;
-        }
       }
       Rl[base + d + 1] = NONE;
+      // kt sits on this round's diagonals iff kt + d is in [0, 2d] and even.
+      const ktj = kt + d;
+      if (ktj >= 0 && ktj <= d + d && (ktj & 1) === 0 && Rl[base + (ktj >> 1)] === n1) {
+        D = d;
+        K = kt;
+        break;
+      }
       base += d + 2;
     }
   }
