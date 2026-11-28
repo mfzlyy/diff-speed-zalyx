@@ -10,7 +10,7 @@ import { setFlagsFromString } from 'node:v8';
 
 // V8 flags are set before solve.js is imported so all of its work runs under
 // them (the rules allow an entry to tune V8's flags like the baseline does).
-setFlagsFromString('--no-incremental-marking');
+setFlagsFromString('--no-incremental-marking --no-liftoff');
 
 const { run, runAll } = (await import(new URL('./solve.js', import.meta.url).href)) as {
   run: (input: unknown) => unknown;
